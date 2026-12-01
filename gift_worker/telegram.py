@@ -54,6 +54,37 @@ class GiftTelegram:
             self.is_connected = False
             logger.info("🔌 Соединение закрыто")
 
+    async def ensure_connected(self) -> None:
+        """
+        Проверить соединение и при необходимости переподключиться.
+
+        Нужно потому, что после сетевого сбоя Telethon исчерпывает
+        авто-реконнекты и больше не пытается подключиться сам —
+        воркер должен восстанавливать соединение вручную.
+
+        Raises:
+            RuntimeError: Если сессия не авторизована.
+            ConnectionError/OSError: Если переподключиться не удалось.
+        """
+        if self.client.is_connected():
+            self.is_connected = True
+            return
+
+        logger.warning("⚠️ Соединение с Telegram потеряно. Переподключаемся...")
+        self.is_connected = False
+
+        await self.client.connect()
+
+        if not await self.client.is_user_authorized():
+            raise RuntimeError(
+                "Telethon session is not authorized. "
+                "Run 'python auth_session.py' to authenticate first."
+            )
+
+        self.is_connected = True
+        me = await self.client.get_me()
+        logger.info(f"✅ Переподключено как: {me.first_name} (@{me.username}, ID: {me.id})")
+
     async def get_available_gifts(self) -> list[dict]:
         """
         Получить список доступных подарков через getAvailableGifts
@@ -199,12 +230,23 @@ class GiftTelegram:
             
         Returns:
             True если пользователь существует и доступен
+
+        Raises:
+            ConnectionError/OSError: Если нет соединения с Telegram
+                (это временная ошибка, её нельзя трактовать как
+                "пользователь не найден").
         """
         try:
             user = await self.client.get_entity(user_id)
             return user is not None
         except (ValueError, UserIdInvalidError):
+            # Реально несуществующий/недоступный пользователь
             return False
+        except (ConnectionError, OSError) as e:
+            # Сетевая ошибка — пробрасываем наверх, чтобы воркер
+            # переподключился и повторил позже, а не сжёг попытку
+            logger.error(f"🌐 Нет соединения с Telegram при проверке {user_id}: {e}")
+            raise
         except Exception as e:
             logger.error(f"❌ Ошибка проверки пользователя {user_id}: {e}")
             return False

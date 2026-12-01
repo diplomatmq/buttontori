@@ -147,6 +147,23 @@ async def process_delivery(db: Database, telegram: GiftTelegram, delivery_id: in
         # Помечаем как failed сразу (будет failed после всех attempts)
         await db.mark_delivery_failed(delivery.delivery_id, error_msg)
     
+    except (ConnectionError, OSError) as e:
+        # Сетевая ошибка / потеря соединения с Telegram — временная проблема.
+        # НЕ считаем попытку и НЕ помечаем как failed: оставляем в очереди,
+        # чтобы выдать подарок после восстановления связи.
+        error_msg = f"Connection error: {type(e).__name__}: {str(e)}"
+        logger.warning(
+            f"🌐 Delivery {delivery.delivery_id}: {error_msg}. Оставляю в очереди."
+        )
+        await db.mark_delivery_failed(delivery.delivery_id, error_msg, increment_attempts=False)
+
+        # Пробуем сразу восстановить соединение для следующих доставок
+        telegram.is_connected = False
+        try:
+            await telegram.ensure_connected()
+        except Exception as reconnect_error:
+            logger.error(f"❌ Не удалось переподключиться к Telegram: {reconnect_error}")
+
     except Exception as e:
         # Неожиданная ошибка - логируем и повторяем попытку
         error_msg = f"{type(e).__name__}: {str(e)}"
@@ -232,7 +249,19 @@ async def main() -> None:
         cycle_count = 0
         while True:
             cycle_count += 1
-            
+
+            # Следим за соединением с Telegram: после сетевого сбоя Telethon
+            # прекращает авто-реконнект, поэтому восстанавливаем связь сами.
+            try:
+                await telegram.ensure_connected()
+            except Exception as e:
+                logger.error(f"❌ Нет соединения с Telegram: {e}")
+                logger.info(
+                    f"⏰ Повтор подключения через {WORKER_POLL_INTERVAL * 6}с"
+                )
+                await asyncio.sleep(WORKER_POLL_INTERVAL * 6)
+                continue
+
             # Получаем список pending доставок
             delivery_ids = await db.pending_delivery_ids()
             
